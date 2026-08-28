@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AI Digital Human - Avatar Engine v7.0</title>
+<title>AI Digital Human - Avatar Engine v7.1</title>
 
 <script type="importmap">
 {
@@ -483,7 +483,7 @@ body {
 
 <div id="settings-panel" class="hidden">
     <div style="display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-weight:700; color:#fff; font-size:0.8rem;">🧑‍🎤 Avatar v7.0</span>
+        <span style="font-weight:700; color:#fff; font-size:0.8rem;">🧑‍🎤 Avatar v7.1</span>
     </div>
 
     <div class="section-title">👤 Character</div>
@@ -534,6 +534,21 @@ body {
 
     <label>Speech Rate</label>
     <input type="range" id="speech-rate" min="0.5" max="1.5" step="0.05" value="0.95" />
+
+    <div class="section-title">🎙️ Whisper STT</div>
+    <label>Whisper API URL</label>
+    <input id="whisper-url" placeholder="https://api.openai.com/v1/audio/transcriptions" />
+
+    <label>Whisper API Key</label>
+    <input id="whisper-key" type="password" placeholder="sk-..." />
+
+    <label>Whisper Model</label>
+    <select id="whisper-model">
+        <option value="whisper-1">whisper-1</option>
+        <option value="whisper-large-v3">whisper-large-v3</option>
+        <option value="whisper-medium">whisper-medium</option>
+        <option value="whisper-small">whisper-small</option>
+    </select>
 </div>
 
 <!-- ═══ MAIN UI ═══ -->
@@ -730,37 +745,243 @@ class APIClient {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// SPEECH SERVICE — Whisper STT + Browser TTS + Viseme Timeline
+// WHISPER STT SERVICE — Real Whisper API + Browser Fallback
+// ═══════════════════════════════════════════════════════════════════
+class WhisperSTT {
+    constructor() {
+        this.apiURL = '';
+        this.apiKey = '';
+        this.model  = 'whisper-1';
+        this.mediaRecorder = null;
+        this.audioChunks   = [];
+        this.isRecording   = false;
+        this.stream        = null;
+        this.browserRec    = null;
+        this.useWhisper    = false;
+        this.onResult      = null;
+        this.onError       = null;
+        this.onEnd         = null;
+    }
+
+    configure(url, key, model) {
+        this.apiURL = url || '';
+        this.apiKey = key || '';
+        this.model  = model || 'whisper-1';
+        this.useWhisper = !!(url && key);
+    }
+
+    isAvailable() {
+        return this.useWhisper || !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+    }
+
+    async start(onResult, onError, onEnd, lang = 'en-US') {
+        this.onResult = onResult;
+        this.onError  = onError;
+        this.onEnd    = onEnd;
+
+        if (this.useWhisper) {
+            await this._startWhisperRecording(lang);
+        } else {
+            this._startBrowserRecognition(lang);
+        }
+    }
+
+    // ── Whisper API path ──
+    async _startWhisperRecording(lang) {
+        try {
+            this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            this.audioChunks = [];
+            this.isRecording = true;
+
+            // Use webm/opus which Whisper accepts
+            const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+                ? 'audio/webm;codecs=opus'
+                : 'audio/webm';
+
+            this.mediaRecorder = new MediaRecorder(this.stream, { mimeType });
+            this.mediaRecorder.ondataavailable = (e) => {
+                if (e.data.size > 0) this.audioChunks.push(e.data);
+            };
+            this.mediaRecorder.onstop = () => this._sendToWhisper(lang);
+            this.mediaRecorder.start();
+        } catch (err) {
+            this.isRecording = false;
+            this.onError?.(`Mic access denied: ${err.message}`);
+        }
+    }
+
+    async _sendToWhisper(lang) {
+        if (this.audioChunks.length === 0) {
+            this.onError?.('No audio captured');
+            return;
+        }
+
+        const audioBlob = new Blob(this.audioChunks, { type: 'audio/webm' });
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'recording.webm');
+        formData.append('model', this.model);
+        formData.append('language', lang.split('-')[0]);
+
+        try {
+            const response = await fetch(this.apiURL, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${this.apiKey}` },
+                body: formData
+            });
+
+            if (!response.ok) {
+                const errText = await response.text();
+                this.onError?.(`Whisper API error: ${response.status} ${errText.slice(0, 200)}`);
+                return;
+            }
+
+            const data = await response.json();
+            const text = data.text || '';
+            if (text.trim()) {
+                this.onResult?.(text, true);
+                this.onEnd?.(text.trim());
+            } else {
+                this.onEnd?.('');
+            }
+        } catch (err) {
+            this.onError?.(`Whisper network error: ${err.message}`);
+        } finally {
+            this._cleanupStream();
+        }
+    }
+
+    _cleanupStream() {
+        if (this.stream) {
+            this.stream.getTracks().forEach(t => t.stop());
+            this.stream = null;
+        }
+        this.isRecording = false;
+    }
+
+    // ── Browser fallback path ──
+    _startBrowserRecognition(lang) {
+        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRec) {
+            this.onError?.('Speech recognition not supported. Configure Whisper API in settings.');
+            return;
+        }
+
+        this.browserRec = new SpeechRec();
+        this.browserRec.continuous     = false;
+        this.browserRec.interimResults = true;
+        this.browserRec.lang           = lang;
+
+        let final = '';
+        this.browserRec.onresult = (e) => {
+            let interim = '', isFinal = false;
+            for (let i = e.resultIndex; i < e.results.length; i++) {
+                const tr = e.results[i][0].transcript;
+                if (e.results[i].isFinal) { final += tr; isFinal = true; } else interim += tr;
+            }
+            this.onResult?.(final + interim, isFinal);
+            if (isFinal && final.trim().length > 0) {
+                this.onEnd?.(final.trim());
+                final = '';
+            }
+        };
+        this.browserRec.onerror = (e) => this.onError?.(e.error);
+        this.browserRec.onend = () => {
+            this.isRecording = false;
+            if (final.trim().length > 2) this.onEnd?.(final.trim());
+            final = '';
+        };
+
+        try {
+            this.browserRec.start();
+            this.isRecording = true;
+        } catch (err) {
+            this.onError?.(`Recognition start failed: ${err.message}`);
+        }
+    }
+
+    stop() {
+        if (this.useWhisper && this.mediaRecorder && this.isRecording) {
+            this.mediaRecorder.stop();
+        } else if (this.browserRec) {
+            try { this.browserRec.stop(); } catch {}
+        }
+        this.isRecording = false;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// SPEECH SERVICE — TTS + Viseme Timeline (Arabic + English)
 // ═══════════════════════════════════════════════════════════════════
 class SpeechService {
     constructor() {
         this.synthesis   = window.speechSynthesis;
-        this.recognition = null;
-        this.isListening = false;
+        this.isSpeaking  = false;
+        this._visemeFrame = null;
+        this._lastViseme   = 'sil';
+        this._lastIntensity = 0;
+        this._voicesLoaded = false;
 
-        // Prerendered fallback voices
-        this.langVoices = new Map();
-
-        // English + Arabic viseme / phoneme maps
+        // ── Viseme definitions (mouth shapes) ──
         this.visemeMap = {
-            sil: { open: 0, smile: 0, pucker: 0 },
-            PP:  { open: 0.05, smile: 0,    pucker: 0.9 },
-            FF:  { open: 0.20, smile: 0,    pucker: 0.6 },
-            TH:  { open: 0.30, smile: 0,    pucker: 0.1 },
-            DD:  { open: 0.30, smile: 0,    pucker: 0.1 },
-            kk:  { open: 0.35, smile: 0,    pucker: 0.05 },
-            CH:  { open: 0.25, smile: 0.1,  pucker: 0.4 },
-            SS:  { open: 0.20, smile: 0,    pucker: 0.3 },
-            nn:  { open: 0.40, smile: 0,    pucker: 0.05 },
-            RR:  { open: 0.40, smile: 0.05, pucker: 0.3 },
-            aa:  { open: 0.85, smile: 0.1,  pucker: 0 },
-            E:   { open: 0.55, smile: 0.2,  pucker: 0 },
-            I:   { open: 0.35, smile: 0.15, pucker: 0 },
-            O:   { open: 0.70, smile: 0,    pucker: 0.55 },
-            U:   { open: 0.45, smile: 0,    pucker: 0.75 }
+            sil: { open: 0,    smile: 0,    pucker: 0    },
+            PP:  { open: 0.05, smile: 0,    pucker: 0.9  }, // ب م پ
+            FF:  { open: 0.20, smile: 0,    pucker: 0.6  }, // ف
+            TH:  { open: 0.30, smile: 0,    pucker: 0.1  }, // ث ذ
+            DD:  { open: 0.30, smile: 0,    pucker: 0.1  }, // د ت ط
+            kk:  { open: 0.35, smile: 0,    pucker: 0.05 }, // ك ق ك
+            CH:  { open: 0.25, smile: 0.1,  pucker: 0.4  }, // ش ج چ
+            SS:  { open: 0.20, smile: 0,    pucker: 0.3  }, // س ز ص
+            nn:  { open: 0.40, smile: 0,    pucker: 0.05 }, // ن ل ر
+            RR:  { open: 0.40, smile: 0.05, pucker: 0.3  }, // ر
+            aa:  { open: 0.85, smile: 0.1,  pucker: 0    }, // اَ ا
+            E:   { open: 0.55, smile: 0.2,  pucker: 0    }, // e هَ
+            I:   { open: 0.35, smile: 0.15, pucker: 0    }, // i يِ
+            O:   { open: 0.70, smile: 0,    pucker: 0.55 }, // o وُ
+            U:   { open: 0.45, smile: 0,    pucker: 0.75 }, // u وُ
+            GH:  { open: 0.50, smile: 0,    pucker: 0.2  }, // غ خ
+            HA:  { open: 0.60, smile: 0,    pucker: 0    }, // ه ح
+            AA:  { open: 0.90, smile: 0,    pucker: 0    }, // ا آ
+            AI:  { open: 0.65, smile: 0.15, pucker: 0    }, // ai يَ
+            OU:  { open: 0.55, smile: 0,    pucker: 0.65 }, // au وَ
+            KH:  { open: 0.45, smile: 0,    pucker: 0.15 }, // خ
+            QAF: { open: 0.40, smile: 0,    pucker: 0.1  }, // ق
+            AIN: { open: 0.50, smile: 0,    pucker: 0.15 }, // ع
+            TTA: { open: 0.30, smile: 0,    pucker: 0.05 }, // ط
+            DAD: { open: 0.55, smile: 0,    pucker: 0.1  }, // ض
+            ZHA: { open: 0.45, smile: 0,    pucker: 0.2  }, // ظ
+            SAD: { open: 0.25, smile: 0,    pucker: 0.35 }, // ص
+            DHA: { open: 0.35, smile: 0,    pucker: 0.1  }, // ذ
+            KAF: { open: 0.35, smile: 0,    pucker: 0.05 }, // ك
+            HAA: { open: 0.60, smile: 0,    pucker: 0    }, // ح
+            TT:  { open: 0.30, smile: 0,    pucker: 0.1  }, // ت
+            BB:  { open: 0.05, smile: 0,    pucker: 0.9  }, // ب
+            MM:  { open: 0.05, smile: 0,    pucker: 0.85 }, // م
+            WW:  { open: 0.45, smile: 0,    pucker: 0.75 }, // و
+            YY:  { open: 0.35, smile: 0.15, pucker: 0    }, // ي
+            GAF: { open: 0.35, smile: 0,    pucker: 0.05 }, // گ
+            NUN: { open: 0.40, smile: 0,    pucker: 0.05 }, // ن
+            LAM: { open: 0.40, smile: 0,    pucker: 0.05 }, // ل
+            RAA: { open: 0.40, smile: 0.05, pucker: 0.3  }, // ر
+            SHN: { open: 0.25, smile: 0.1,  pucker: 0.4  }, // ش
+            JIM: { open: 0.25, smile: 0.1,  pucker: 0.4  }, // ج
+            ZAY: { open: 0.20, smile: 0,    pucker: 0.3  }, // ز
+            SEEN:{ open: 0.20, smile: 0,    pucker: 0.3  }, // س
+            TAA: { open: 0.30, smile: 0,    pucker: 0.1  }, // ت
+            DAL: { open: 0.30, smile: 0,    pucker: 0.1  }, // د
+            ALF: { open: 0.85, smile: 0.1,  pucker: 0    }, // ا
+            FER: { open: 0.20, smile: 0,    pucker: 0.6  }, // ف
+            THA: { open: 0.30, smile: 0,    pucker: 0.1  }, // ث
+            DHAR:{ open: 0.35, smile: 0,    pucker: 0.1  }, // ذ
+            KHA: { open: 0.45, smile: 0,    pucker: 0.15 }, // خ
+            GHA: { open: 0.50, smile: 0,    pucker: 0.2  }, // غ
+            QQA: { open: 0.40, smile: 0,    pucker: 0.1  }, // ق
+            NOON:{ open: 0.40, smile: 0,    pucker: 0.05 }, // ن
+            WAW: { open: 0.45, smile: 0,    pucker: 0.75 }, // و
+            YAA: { open: 0.35, smile: 0.15, pucker: 0    }  // ي
         };
 
-        this.phonemeMap = {
+        // ── English phoneme map (Latin chars → viseme) ──
+        this.phonemeMapEn = {
             a:'aa', e:'E', i:'I', o:'O', u:'U',
             m:'PP', b:'PP', p:'PP',
             f:'FF', v:'FF', w:'U',
@@ -770,65 +991,97 @@ class SpeechService {
             r:'RR', j:'CH', q:'kk', x:'kk', y:'I'
         };
 
-        // Pre-compute Arabic viseme groups (same phoneme buckets)
-        this.arabicViseme = this.visemeMap;
-    }
-
-    init(onResult, onError, onEnd, onViseme, lang = 'en-US') {
-        this.onResult = onResult;
-        this.onError  = onError;
-        this.onEnd    = onEnd;
-        this.onViseme = onViseme;
-
-        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SpeechRec) { onError?.('Speech recognition not supported'); return false; }
-
-        this.recognition = new SpeechRec();
-        this.recognition.continuous     = false;
-        this.recognition.interimResults = true;
-        this.recognition.lang           = lang;
-
-        let final = '';
-        this.recognition.onresult = (e) => {
-            let interim = '', isFinal = false;
-            for (let i = e.resultIndex; i < e.results.length; i++) {
-                const tr = e.results[i][0].transcript;
-                if (e.results[i].isFinal) { final += tr; isFinal = true; } else interim += tr;
-            }
-            onResult?.(final + interim, isFinal);
-            if (isFinal && final.trim().length > 0) {
-                onEnd?.(final.trim());
-                final = '';
-            }
+        // ── Arabic phoneme map (Arabic chars → viseme) ──
+        this.phonemeMapAr = {
+            // الحروف المتحركة (short vowels)
+            'َ':'aa', 'ُ':'U', 'ِ':'I',
+            // الحروف الطويلة
+            'ا':'AA', 'ى':'AA', 'آ':'AA',
+            'و':'WW', 'ي':'YY',
+            // الحروف الشفوية (bilabial)
+            'ب':'BB', 'م':'MM',
+            // الحروف الشفوية (labiodental)
+            'ف':'FER',
+            // الحروف الثوية (dental)
+            'ث':'THA', 'ذ':'DHAR',
+            // الحروف اللثوية (alveolar)
+            'ت':'TT', 'د':'DAL', 'ط':'TTA',
+            'ن':'NUN', 'ل':'LAM', 'ر':'RAA',
+            'س':'SEEN', 'ز':'ZAY', 'ص':'SAD',
+            // الحروف الخلفية (postalveolar/palatal)
+            'ش':'SHN', 'ج':'JIM',
+            // الحروف الحلقية (velar/uvular/pharyngeal)
+            'ك':'KAF', 'ق':'QQA', 'خ':'KHA', 'غ':'GHA',
+            'ع':'AIN', 'ح':'HAA', 'ه':'HA',
+            // الحروف الخاصة
+            'ض':'DAD', 'ظ':'ZHA', 'ء':'sil',
+            // التشكيل الإضافي
+            'ً':'aa', 'ٌ':'U', 'ٌ':'I',
+            'ّ':'sil', 'ْ':'sil', 'ـ':'sil',
+            // أرقام وحروف لاتينية (fallback)
+            '0':'sil','1':'sil','2':'sil','3':'sil','4':'sil',
+            '5':'sil','6':'sil','7':'sil','8':'sil','9':'sil'
         };
-        this.recognition.onerror = (e) => onError?.(e.error);
-        this.recognition.onend = () => {
-            this.isListening = false;
-            if (final.trim().length > 2) onEnd?.(final.trim());
-            final = '';
+
+        // ── Arabic digraphs / special combinations ──
+        this.arabicDigraphs = {
+            'لا':'LAM', // لام ألف
+            'ال':'sil', // أل التعريف (تُنطق كوحدة)
         };
-        return true;
+
+        // ── English digraphs ──
+        this.englishDigraphs = {
+            'ch':'CH', 'sh':'CH', 'th':'TH',
+            'ph':'FF', 'wh':'U', 'ck':'kk',
+            'ng':'nn', 'oo':'U', 'ee':'I',
+            'ar':'aa', 'er':'E', 'or':'O',
+            'ai':'E', 'ay':'E', 'ou':'U', 'ow':'U'
+        };
+
+        // ── Punctuation → pause durations (ms) ──
+        this.punctuationPauses = {
+            '.': 300, '۔': 300,     // full stop
+            ',': 150, '،': 150,     // comma (Arabic + English)
+            '!': 350, '؟': 350, '?': 350,  // question
+            ';': 200, '؛': 200,     // semicolon
+            ':': 200,              // colon
+            '—': 250, '–': 250,    // dash
+            '\n': 400              // line break
+        };
     }
 
-    startListening() {
-        if (this.recognition && !this.isListening) {
-            try { this.recognition.start(); this.isListening = true; } catch {}
-        }
-    }
-    stopListening() {
-        if (this.recognition && this.isListening) {
-            try { this.recognition.stop(); } catch {}
-            this.isListening = false;
-        }
+    // ── Load voices (async, some browsers need a moment) ──
+    _ensureVoices() {
+        return new Promise((resolve) => {
+            if (this._voicesLoaded) { resolve(); return; }
+            let voices = this.synthesis?.getVoices() || [];
+            if (voices.length > 0) {
+                this._voicesLoaded = true;
+                resolve();
+                return;
+            }
+            const handler = () => {
+                this._voicesLoaded = true;
+                resolve();
+            };
+            if (this.synthesis) {
+                this.synthesis.onvoiceschanged = handler;
+            }
+            // Fallback timeout
+            setTimeout(handler, 2000);
+        });
     }
 
     pickVoice(lang) {
+        if (!this.synthesis) return null;
         const voices = this.synthesis.getVoices();
         if (!voices.length) return null;
-        // Prefer exact match
+
+        // Exact match
         let v = voices.find(x => x.lang === lang);
         if (v) return v;
-        // Then language family
+
+        // Language family
         const family = lang.split('-')[0];
         v = voices.find(x => x.lang.startsWith(family) && x.localService);
         if (v) return v;
@@ -837,115 +1090,258 @@ class SpeechService {
         return voices[0];
     }
 
-    speakWithLipSync(text, onStart, onEnd, opts = {}) {
+    // ── Split text into sentences for natural TTS ──
+    _splitIntoSentences(text) {
+        // Split on sentence-ending punctuation, keeping the delimiter
+        const parts = text.split(/([.!?؟!\n]+)\s*/);
+        const sentences = [];
+        for (let i = 0; i < parts.length; i++) {
+            if (parts[i] && parts[i].trim()) {
+                let s = parts[i].trim();
+                // Attach the delimiter if it's a separate part
+                if (i + 1 < parts.length && /^[.!?؟!]+$/.test(parts[i + 1])) {
+                    s += parts[i + 1];
+                    i++; // skip delimiter
+                }
+                if (s.trim()) sentences.push(s.trim());
+            }
+        }
+        return sentences.length > 0 ? sentences : [text];
+    }
+
+    // ── Main speak function with sentence-by-sentence TTS ──
+    async speakWithLipSync(text, onStart, onEnd, opts = {}) {
         if (!this.synthesis || !text?.trim()) { onEnd?.(); return; }
 
         this.synthesis.cancel();
         this._stopVisemeTimeline();
 
-        const utterance = new SpeechSynthesisUtterance(text);
+        await this._ensureVoices();
+
         const lang = opts.lang || 'en-US';
         const rate = opts.rate ?? 0.95;
-        utterance.lang  = lang;
-        utterance.rate  = rate;
-        utterance.pitch = 1.0;
+        const isArabic = lang.startsWith('ar');
 
-        const voice = this.pickVoice(lang);
-        if (voice) utterance.voice = voice;
+        // Split into sentences for natural delivery
+        const sentences = this._splitIntoSentences(text);
 
-        const timeline = this._generateVisemeTimeline(text, rate);
-        const startTime = performance.now();
-        let spoken = false;
+        this.isSpeaking = true;
+        onStart?.();
 
-        utterance.onstart = () => {
-            if (!spoken) {
-                spoken = true;
-                onStart?.();
+        // Speak each sentence sequentially
+        for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+            if (!this.isSpeaking) break; // interrupted
+
+            const sentence = sentences[sIdx];
+            await this._speakSentence(sentence, lang, rate, isArabic);
+
+            // Natural pause between sentences (except last)
+            if (sIdx < sentences.length - 1 && this.isSpeaking) {
+                await this._wait(250);
             }
-        };
+        }
 
-        utterance.onend = () => {
-            this._stopVisemeTimeline();
-            onEnd?.();
-        };
-
-        utterance.onerror = (e) => {
-            // 'interrupted' / 'canceled' are normal stop cases
-            if (e.error === 'interrupted' || e.error === 'canceled') {
-                this._stopVisemeTimeline();
-                onEnd?.();
-            }
-        };
-
-        this.synthesis.speak(utterance);
-
-        // Drive the viseme timeline in parallel with the utterance
-        this._visemeFrame = requestAnimationFrame(function tick() {
-            if (!this.synthesis || !this.synthesis.speaking) {
-                this._stopVisemeTimeline();
-                return;
-            }
-            const elapsed = performance.now() - startTime;
-            let active = 'sil', intensity = 0;
-            for (const item of timeline) {
-                if (elapsed >= item.startTime && elapsed < item.startTime + item.duration) {
-                    active = item.phoneme;
-                    const t = (elapsed - item.startTime) / item.duration;
-                    intensity = Math.sin(t * Math.PI) * 0.85 + 0.15;
-                    break;
-                }
-            }
-            if (active !== this._lastViseme || Math.abs((intensity - (this._lastIntensity || 0)) > 0.05)) {
-                this._lastViseme = active;
-                this._lastIntensity = intensity;
-                this.onViseme?.(active, intensity);
-            }
-            this._visemeFrame = requestAnimationFrame(tick.bind(this));
-        }.bind(this));
+        this.isSpeaking = false;
+        this._stopVisemeTimeline();
+        onEnd?.();
     }
 
-    _generateVisemeTimeline(text, rate = 1) {
+    _speakSentence(sentence, lang, rate, isArabic) {
+        return new Promise((resolve) => {
+            if (!this.isSpeaking) { resolve(); return; }
+
+            const utterance = new SpeechSynthesisUtterance(sentence);
+            utterance.lang  = lang;
+            utterance.rate  = rate;
+            utterance.pitch = 1.0;
+
+            const voice = this.pickVoice(lang);
+            if (voice) utterance.voice = voice;
+
+            let started = false;
+
+            utterance.onstart = () => { started = true; };
+
+            utterance.onend = () => { resolve(); };
+
+            utterance.onerror = (e) => {
+                if (e.error === 'interrupted' || e.error === 'canceled') {
+                    resolve();
+                } else {
+                    console.warn('TTS error:', e.error);
+                    resolve();
+                }
+            };
+
+            this.synthesis.speak(utterance);
+
+            // Start viseme timeline for this sentence
+            const timeline = this._generateVisemeTimeline(sentence, rate, isArabic);
+            const startTime = performance.now();
+
+            this._visemeFrame = requestAnimationFrame(function tick() {
+                if (!this.isSpeaking || !this.synthesis || !this.synthesis.speaking) {
+                    this._stopVisemeTimeline();
+                    if (!started) resolve(); // if onstart never fired
+                    return;
+                }
+                const elapsed = performance.now() - startTime;
+                let active = 'sil', intensity = 0;
+                for (const item of timeline) {
+                    if (elapsed >= item.startTime && elapsed < item.startTime + item.duration) {
+                        active = item.phoneme;
+                        const t = (elapsed - item.startTime) / item.duration;
+                        intensity = Math.sin(t * Math.PI) * 0.85 + 0.15;
+                        break;
+                    }
+                }
+                if (active !== this._lastViseme || Math.abs(intensity - (this._lastIntensity || 0)) > 0.05) {
+                    this._lastViseme = active;
+                    this._lastIntensity = intensity;
+                    this.onViseme?.(active, intensity);
+                }
+                this._visemeFrame = requestAnimationFrame(tick.bind(this));
+            }.bind(this));
+        });
+    }
+
+    _wait(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    // ── Generate viseme timeline (Arabic + English) ──
+    _generateVisemeTimeline(text, rate = 1, isArabic = false) {
         const timeline = [];
-        const clean = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ');
+        const speed = 1 / Math.max(0.5, Math.min(1.5, rate));
+
+        if (isArabic) {
+            this._generateArabicTimeline(text, speed, timeline);
+        } else {
+            this._generateEnglishTimeline(text, speed, timeline);
+        }
+        return timeline;
+    }
+
+    // ── Arabic viseme timeline ──
+    _generateArabicTimeline(text, speed, timeline) {
+        // Normalize: keep Arabic letters, vowels, and punctuation
+        const clean = text.replace(/[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u064B-\u065F\u0670\u0640\s.,!?؟؛:،—–\n]/g, ' ');
         const tokens = clean.split(/\s+/).filter(Boolean);
         let time = 0;
-        const speed = 1 / Math.max(0.5, Math.min(1.5, rate));
 
         for (const token of tokens) {
             const chars = [...token];
-            for (let i = 0; i < chars.length; i++) {
+            let i = 0;
+
+            while (i < chars.length) {
                 let ch = chars[i];
-                let phoneme = this.phonemeMap[ch];
-                // digraphs
+                let phoneme = null;
+                let consumed = 1;
+
+                // Skip tatweel and diacritics that don't add phonemes
+                if (ch === 'ـ' || ch === 'ّ' || ch === 'ْ') {
+                    i++;
+                    continue;
+                }
+
+                // Check digraphs first (e.g., لا)
+                if (i + 1 < chars.length) {
+                    const pair = chars[i] + chars[i + 1];
+                    if (this.arabicDigraphs[pair]) {
+                        phoneme = this.arabicDigraphs[pair];
+                        consumed = 2;
+                    }
+                }
+
+                // Check diacritics (vowels)
+                if (!phoneme && this.phonemeMapAr[ch]) {
+                    phoneme = this.phonemeMapAr[ch];
+                }
+
+                // Default fallback
+                if (!phoneme) phoneme = 'aa';
+
+                // Duration based on letter type
+                let base = 80;
+                const vowels = ['َ','ُ','ِ','ً','ٌ','ٍ','ا','ى','آ','و','ي'];
+                const longVowels = ['ا','ى','آ','و','ي'];
+                const bilabials = ['ب','م'];
+                const gutturals = ['ع','ح','ه','خ','غ','ق','ك'];
+
+                if (longVowels.includes(ch)) base = 140;
+                else if (vowels.includes(ch)) base = 100;
+                else if (bilabials.includes(ch)) base = 90;
+                else if (gutturals.includes(ch)) base = 85;
+                else if (ch === 'ر') base = 75;
+                else if (ch === 'ن' || ch === 'ل') base = 90;
+                else base = 80;
+
+                const dur = base * speed * (0.85 + Math.random() * 0.3);
+                timeline.push({ phoneme, char: ch, startTime: time, duration: dur });
+                time += dur;
+                i += consumed;
+            }
+
+            // Inter-word pause
+            time += 50 * speed;
+        }
+    }
+
+    // ── English viseme timeline ──
+    _generateEnglishTimeline(text, speed, timeline) {
+        const clean = text.toLowerCase().replace(/[^\p{L}\p{N}\s.,!?;:—–\n]/gu, ' ');
+        const tokens = clean.split(/\s+/).filter(Boolean);
+        let time = 0;
+
+        for (const token of tokens) {
+            const chars = [...token];
+            let i = 0;
+
+            while (i < chars.length) {
+                let ch = chars[i];
+                let phoneme = this.phonemeMapEn[ch];
+                let consumed = 1;
+
+                // Check digraphs
                 if (i + 1 < chars.length) {
                     const pair = ch + chars[i + 1];
-                    if (pair === 'ch' || pair === 'sh') { phoneme = 'CH'; i++; }
-                    else if (pair === 'th') { phoneme = 'TH'; i++; }
+                    if (this.englishDigraphs[pair]) {
+                        phoneme = this.englishDigraphs[pair];
+                        consumed = 2;
+                    }
                 }
+
                 if (!phoneme) phoneme = 'aa';
 
                 const base = 'aeiou'.includes(ch) ? 130 : 'mbp'.includes(ch) ? 95 : 70;
                 const dur = base * speed * (0.85 + Math.random() * 0.3);
                 timeline.push({ phoneme, char: ch, startTime: time, duration: dur });
                 time += dur;
+                i += consumed;
             }
-            // pause between words
+
+            // Inter-word pause
             time += 60 * speed;
         }
-        return timeline;
     }
 
     _stopVisemeTimeline() {
-        if (this._visemeFrame) { cancelAnimationFrame(this._visemeFrame); this._visemeFrame = null; }
+        if (this._visemeFrame) {
+            cancelAnimationFrame(this._visemeFrame);
+            this._visemeFrame = null;
+        }
         this.onViseme?.('sil', 0);
     }
 
     stopSpeaking() {
+        this.isSpeaking = false;
         if (this.synthesis) try { this.synthesis.cancel(); } catch {}
         this._stopVisemeTimeline();
     }
 
-    getVisemeData(viseme) { return this.visemeMap[viseme] || this.visemeMap.sil; }
+    getVisemeData(viseme) {
+        return this.visemeMap[viseme] || this.visemeMap.sil;
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1286,6 +1682,7 @@ class App {
         this.container = document.getElementById('canvas-container');
         this.avatar    = new AvatarEngine(this.container);
         this.speech    = new SpeechService();
+        this.whisper   = new WhisperSTT();
         this.api       = new APIClient();
 
         // Give the avatar a back-reference to the speech service so it can read viseme data
@@ -1296,15 +1693,13 @@ class App {
         this.isSpeaking   = false;
         this.autoSpeak    = true;
         this.currentText  = '';
+        this._bargeIn      = false; // barge-in flag
 
-        const lang = document.getElementById('voice-lang')?.value || 'en-US';
-        this.speech.init(
-            (text, isFinal) => this._onSpeechResult(text, isFinal),
-            (err)          => console.warn('Speech error:', err),
-            (finalText)    => this._onSpeechEnd(finalText),
-            (viseme, intensity) => this._onViseme(viseme, intensity),
-            lang
-        );
+        // Wire up viseme callback
+        this.speech.onViseme = (viseme, intensity) => this._onViseme(viseme, intensity);
+
+        // Configure Whisper from settings
+        this._configureWhisper();
 
         this._bindUI();
         this._syncConfig();
@@ -1319,8 +1714,15 @@ class App {
         window.addEventListener('resize', () => this.avatar.resize());
         this._showToast('🎤 Nova ready! Speak or type to chat.');
 
-        console.log('🚀 Avatar v7.0 ready.');
+        console.log('🚀 Avatar v7.1 ready.');
         console.log('📌 Commands: icon.happy(), icon.wave(), icon.shake()');
+    }
+
+    _configureWhisper() {
+        const url   = document.getElementById('whisper-url')?.value || '';
+        const key   = document.getElementById('whisper-key')?.value || '';
+        const model = document.getElementById('whisper-model')?.value || 'whisper-1';
+        this.whisper.configure(url, key, model);
     }
 
     _syncConfig() {
@@ -1342,8 +1744,8 @@ class App {
 
         const micBtn = document.getElementById('mic-btn');
         micBtn.addEventListener('click', () => {
-            if (this.speech.isListening) {
-                this.speech.stopListening();
+            if (this.whisper.isRecording) {
+                this.whisper.stop();
                 micBtn.classList.remove('recording');
                 micBtn.textContent = '🎤';
             } else {
@@ -1381,13 +1783,8 @@ class App {
         });
 
         document.getElementById('voice-lang').addEventListener('change', (e) => {
-            this.speech.init(
-                (t, f) => this._onSpeechResult(t, f),
-                (err)  => console.warn('Speech error:', err),
-                (t)    => this._onSpeechEnd(t),
-                (v, i) => this._onViseme(v, i),
-                e.target.value
-            );
+            // Reconfigure Whisper if needed
+            this._configureWhisper();
         });
 
         ['api-base', 'api-key', 'model-name'].forEach(id => {
@@ -1396,16 +1793,41 @@ class App {
             el.addEventListener('input',  () => this._syncConfig());
         });
 
+        ['whisper-url', 'whisper-key', 'whisper-model'].forEach(id => {
+            const el = document.getElementById(id);
+            el.addEventListener('change', () => this._configureWhisper());
+            el.addEventListener('input',  () => this._configureWhisper());
+        });
+
         // Click on agent icon = wave gesture
         document.getElementById('agent-icon-container').addEventListener('click', () => icon.wave());
     }
 
     _startVoiceInput() {
+        // ── Barge-in: if avatar is speaking, stop it ──
+        if (this.isSpeaking) {
+            this.speech.stopSpeaking();
+            this.isSpeaking = false;
+            this._bargeIn = true;
+            document.getElementById('voice-indicator').classList.remove('active');
+            document.getElementById('lip-sync-visualizer').classList.remove('active');
+            this._showToast('🔇 Stopped speaking, listening...');
+        }
+
         const micBtn = document.getElementById('mic-btn');
         micBtn.textContent = '🔴';
         micBtn.classList.add('recording');
         this._showToast('🎤 Listening... Speak now');
-        this.speech.startListening();
+
+        const lang = document.getElementById('voice-lang')?.value || 'en-US';
+
+        this.whisper.start(
+            (text, isFinal) => this._onSpeechResult(text, isFinal),
+            (err)          => this._onSpeechError(err),
+            (finalText)    => this._onSpeechEnd(finalText),
+            lang
+        );
+
         this.avatar.setState('LISTENING');
         this.avatar.setExpression('listening');
         this._updateTranscript('Listening...', '👤 You');
@@ -1415,6 +1837,16 @@ class App {
     _onSpeechResult(text /*, isFinal*/) {
         this.currentText = text;
         this._updateTranscript(text, '👤 You');
+    }
+
+    _onSpeechError(err) {
+        console.warn('Speech error:', err);
+        const micBtn = document.getElementById('mic-btn');
+        micBtn.textContent = '🎤';
+        micBtn.classList.remove('recording');
+        this._showToast(`⚠️ ${err}`);
+        this.avatar.setState('IDLE');
+        this.avatar.setExpression('neutral');
     }
 
     _onSpeechEnd(finalText) {
@@ -1493,7 +1925,7 @@ class App {
         }
 
         this.isProcessing = false;
-        if (!this.speech.isListening) this.avatar.setState('IDLE');
+        if (!this.whisper.isRecording) this.avatar.setState('IDLE');
     }
 
     _analyzeGestures(text) {
@@ -1550,7 +1982,7 @@ class App {
     _interrupt() {
         if (this._abortCtl) this._abortCtl.abort();
         this.speech.stopSpeaking();
-        this.speech.stopListening();
+        this.whisper.stop();
         this.isProcessing = false;
         this.isSpeaking   = false;
 
