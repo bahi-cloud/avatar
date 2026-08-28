@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AI Digital Human - Avatar Engine v7.1</title>
+<title>AI Digital Human - Avatar Engine v7.3</title>
 
 <script type="importmap">
 {
@@ -483,7 +483,7 @@ body {
 
 <div id="settings-panel" class="hidden">
     <div style="display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-weight:700; color:#fff; font-size:0.8rem;">🧑‍🎤 Avatar v7.1</span>
+        <span style="font-weight:700; color:#fff; font-size:0.8rem;">🧑‍🎤 Avatar v7.3</span>
     </div>
 
     <div class="section-title">👤 Character</div>
@@ -534,21 +534,6 @@ body {
 
     <label>Speech Rate</label>
     <input type="range" id="speech-rate" min="0.5" max="1.5" step="0.05" value="0.95" />
-
-    <div class="section-title">🎙️ Whisper STT</div>
-    <label>Whisper API URL</label>
-    <input id="whisper-url" placeholder="https://api.openai.com/v1/audio/transcriptions" />
-
-    <label>Whisper API Key</label>
-    <input id="whisper-key" type="password" placeholder="sk-..." />
-
-    <label>Whisper Model</label>
-    <select id="whisper-model">
-        <option value="whisper-1">whisper-1</option>
-        <option value="whisper-large-v3">whisper-large-v3</option>
-        <option value="whisper-medium">whisper-medium</option>
-        <option value="whisper-small">whisper-small</option>
-    </select>
 </div>
 
 <!-- ═══ MAIN UI ═══ -->
@@ -745,239 +730,74 @@ class APIClient {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// WHISPER STT SERVICE — Real Whisper API + Browser Fallback
-// ═══════════════════════════════════════════════════════════════════
-class WhisperSTT {
-    constructor() {
-        this.apiURL = '';
-        this.apiKey = '';
-        this.model  = 'whisper-1';
-        this.mediaRecorder = null;
-        this.audioChunks   = [];
-        this.isRecording   = false;
-        this.stream        = null;
-        this.browserRec    = null;
-        this.useWhisper    = false;
-        this.onResult      = null;
-        this.onError       = null;
-        this.onEnd         = null;
-    }
-
-    configure(url, key, model) {
-        this.apiURL = url || '';
-        this.apiKey = key || '';
-        this.model  = model || 'whisper-1';
-        this.useWhisper = !!(url && key);
-    }
-
-    isAvailable() {
-        return this.useWhisper || !!(window.SpeechRecognition || window.webkitSpeechRecognition);
-    }
-
-    async start(onResult, onError, onEnd, lang = 'en-US') {
-        this.onResult = onResult;
-        this.onError  = onError;
-        this.onEnd    = onEnd;
-
-        if (this.useWhisper) {
-            await this._startWhisperRecording(lang);
-        } else {
-            this._startBrowserRecognition(lang);
-        }
-    }
-
-    // ── Whisper API path ──
-    async _startWhisperRecording(lang) {
-        try {
-            this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            this.audioChunks = [];
-            this.isRecording = true;
-
-            // Use webm/opus which Whisper accepts
-            const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-                ? 'audio/webm;codecs=opus'
-                : 'audio/webm';
-
-            this.mediaRecorder = new MediaRecorder(this.stream, { mimeType });
-            this.mediaRecorder.ondataavailable = (e) => {
-                if (e.data.size > 0) this.audioChunks.push(e.data);
-            };
-            this.mediaRecorder.onstop = () => this._sendToWhisper(lang);
-            this.mediaRecorder.start();
-        } catch (err) {
-            this.isRecording = false;
-            this.onError?.(`Mic access denied: ${err.message}`);
-        }
-    }
-
-    async _sendToWhisper(lang) {
-        if (this.audioChunks.length === 0) {
-            this.onError?.('No audio captured');
-            return;
-        }
-
-        const audioBlob = new Blob(this.audioChunks, { type: 'audio/webm' });
-        const formData = new FormData();
-        formData.append('file', audioBlob, 'recording.webm');
-        formData.append('model', this.model);
-        formData.append('language', lang.split('-')[0]);
-
-        try {
-            const response = await fetch(this.apiURL, {
-                method: 'POST',
-                headers: { 'Authorization': `Bearer ${this.apiKey}` },
-                body: formData
-            });
-
-            if (!response.ok) {
-                const errText = await response.text();
-                this.onError?.(`Whisper API error: ${response.status} ${errText.slice(0, 200)}`);
-                return;
-            }
-
-            const data = await response.json();
-            const text = data.text || '';
-            if (text.trim()) {
-                this.onResult?.(text, true);
-                this.onEnd?.(text.trim());
-            } else {
-                this.onEnd?.('');
-            }
-        } catch (err) {
-            this.onError?.(`Whisper network error: ${err.message}`);
-        } finally {
-            this._cleanupStream();
-        }
-    }
-
-    _cleanupStream() {
-        if (this.stream) {
-            this.stream.getTracks().forEach(t => t.stop());
-            this.stream = null;
-        }
-        this.isRecording = false;
-    }
-
-    // ── Browser fallback path ──
-    _startBrowserRecognition(lang) {
-        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SpeechRec) {
-            this.onError?.('Speech recognition not supported. Configure Whisper API in settings.');
-            return;
-        }
-
-        this.browserRec = new SpeechRec();
-        this.browserRec.continuous     = false;
-        this.browserRec.interimResults = true;
-        this.browserRec.lang           = lang;
-
-        let final = '';
-        this.browserRec.onresult = (e) => {
-            let interim = '', isFinal = false;
-            for (let i = e.resultIndex; i < e.results.length; i++) {
-                const tr = e.results[i][0].transcript;
-                if (e.results[i].isFinal) { final += tr; isFinal = true; } else interim += tr;
-            }
-            this.onResult?.(final + interim, isFinal);
-            if (isFinal && final.trim().length > 0) {
-                this.onEnd?.(final.trim());
-                final = '';
-            }
-        };
-        this.browserRec.onerror = (e) => this.onError?.(e.error);
-        this.browserRec.onend = () => {
-            this.isRecording = false;
-            if (final.trim().length > 2) this.onEnd?.(final.trim());
-            final = '';
-        };
-
-        try {
-            this.browserRec.start();
-            this.isRecording = true;
-        } catch (err) {
-            this.onError?.(`Recognition start failed: ${err.message}`);
-        }
-    }
-
-    stop() {
-        if (this.useWhisper && this.mediaRecorder && this.isRecording) {
-            this.mediaRecorder.stop();
-        } else if (this.browserRec) {
-            try { this.browserRec.stop(); } catch {}
-        }
-        this.isRecording = false;
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// SPEECH SERVICE — TTS + Viseme Timeline (Arabic + English)
+// SPEECH SERVICE — Browser STT + TTS + Viseme Timeline (Arabic + English)
 // ═══════════════════════════════════════════════════════════════════
 class SpeechService {
     constructor() {
         this.synthesis   = window.speechSynthesis;
+        this.recognition = null;
+        this.isListening = false;
         this.isSpeaking  = false;
+        this._voicesLoaded = false;
         this._visemeFrame = null;
         this._lastViseme   = 'sil';
         this._lastIntensity = 0;
-        this._voicesLoaded = false;
+        this.onViseme = null;
 
         // ── Viseme definitions (mouth shapes) ──
         this.visemeMap = {
             sil: { open: 0,    smile: 0,    pucker: 0    },
-            PP:  { open: 0.05, smile: 0,    pucker: 0.9  }, // ب م پ
-            FF:  { open: 0.20, smile: 0,    pucker: 0.6  }, // ف
-            TH:  { open: 0.30, smile: 0,    pucker: 0.1  }, // ث ذ
-            DD:  { open: 0.30, smile: 0,    pucker: 0.1  }, // د ت ط
-            kk:  { open: 0.35, smile: 0,    pucker: 0.05 }, // ك ق ك
-            CH:  { open: 0.25, smile: 0.1,  pucker: 0.4  }, // ش ج چ
-            SS:  { open: 0.20, smile: 0,    pucker: 0.3  }, // س ز ص
-            nn:  { open: 0.40, smile: 0,    pucker: 0.05 }, // ن ل ر
-            RR:  { open: 0.40, smile: 0.05, pucker: 0.3  }, // ر
-            aa:  { open: 0.85, smile: 0.1,  pucker: 0    }, // اَ ا
-            E:   { open: 0.55, smile: 0.2,  pucker: 0    }, // e هَ
-            I:   { open: 0.35, smile: 0.15, pucker: 0    }, // i يِ
-            O:   { open: 0.70, smile: 0,    pucker: 0.55 }, // o وُ
-            U:   { open: 0.45, smile: 0,    pucker: 0.75 }, // u وُ
-            GH:  { open: 0.50, smile: 0,    pucker: 0.2  }, // غ خ
-            HA:  { open: 0.60, smile: 0,    pucker: 0    }, // ه ح
-            AA:  { open: 0.90, smile: 0,    pucker: 0    }, // ا آ
-            AI:  { open: 0.65, smile: 0.15, pucker: 0    }, // ai يَ
-            OU:  { open: 0.55, smile: 0,    pucker: 0.65 }, // au وَ
-            KH:  { open: 0.45, smile: 0,    pucker: 0.15 }, // خ
-            QAF: { open: 0.40, smile: 0,    pucker: 0.1  }, // ق
-            AIN: { open: 0.50, smile: 0,    pucker: 0.15 }, // ع
-            TTA: { open: 0.30, smile: 0,    pucker: 0.05 }, // ط
-            DAD: { open: 0.55, smile: 0,    pucker: 0.1  }, // ض
-            ZHA: { open: 0.45, smile: 0,    pucker: 0.2  }, // ظ
-            SAD: { open: 0.25, smile: 0,    pucker: 0.35 }, // ص
-            DHA: { open: 0.35, smile: 0,    pucker: 0.1  }, // ذ
-            KAF: { open: 0.35, smile: 0,    pucker: 0.05 }, // ك
-            HAA: { open: 0.60, smile: 0,    pucker: 0    }, // ح
-            TT:  { open: 0.30, smile: 0,    pucker: 0.1  }, // ت
-            BB:  { open: 0.05, smile: 0,    pucker: 0.9  }, // ب
-            MM:  { open: 0.05, smile: 0,    pucker: 0.85 }, // م
-            WW:  { open: 0.45, smile: 0,    pucker: 0.75 }, // و
-            YY:  { open: 0.35, smile: 0.15, pucker: 0    }, // ي
-            GAF: { open: 0.35, smile: 0,    pucker: 0.05 }, // گ
-            NUN: { open: 0.40, smile: 0,    pucker: 0.05 }, // ن
-            LAM: { open: 0.40, smile: 0,    pucker: 0.05 }, // ل
-            RAA: { open: 0.40, smile: 0.05, pucker: 0.3  }, // ر
-            SHN: { open: 0.25, smile: 0.1,  pucker: 0.4  }, // ش
-            JIM: { open: 0.25, smile: 0.1,  pucker: 0.4  }, // ج
-            ZAY: { open: 0.20, smile: 0,    pucker: 0.3  }, // ز
-            SEEN:{ open: 0.20, smile: 0,    pucker: 0.3  }, // س
-            TAA: { open: 0.30, smile: 0,    pucker: 0.1  }, // ت
-            DAL: { open: 0.30, smile: 0,    pucker: 0.1  }, // د
-            ALF: { open: 0.85, smile: 0.1,  pucker: 0    }, // ا
-            FER: { open: 0.20, smile: 0,    pucker: 0.6  }, // ف
-            THA: { open: 0.30, smile: 0,    pucker: 0.1  }, // ث
-            DHAR:{ open: 0.35, smile: 0,    pucker: 0.1  }, // ذ
-            KHA: { open: 0.45, smile: 0,    pucker: 0.15 }, // خ
-            GHA: { open: 0.50, smile: 0,    pucker: 0.2  }, // غ
-            QQA: { open: 0.40, smile: 0,    pucker: 0.1  }, // ق
-            NOON:{ open: 0.40, smile: 0,    pucker: 0.05 }, // ن
-            WAW: { open: 0.45, smile: 0,    pucker: 0.75 }, // و
-            YAA: { open: 0.35, smile: 0.15, pucker: 0    }  // ي
+            PP:  { open: 0.05, smile: 0,    pucker: 0.9  },
+            FF:  { open: 0.20, smile: 0,    pucker: 0.6  },
+            TH:  { open: 0.30, smile: 0,    pucker: 0.1  },
+            DD:  { open: 0.30, smile: 0,    pucker: 0.1  },
+            kk:  { open: 0.35, smile: 0,    pucker: 0.05 },
+            CH:  { open: 0.25, smile: 0.1,  pucker: 0.4  },
+            SS:  { open: 0.20, smile: 0,    pucker: 0.3  },
+            nn:  { open: 0.40, smile: 0,    pucker: 0.05 },
+            RR:  { open: 0.40, smile: 0.05, pucker: 0.3  },
+            aa:  { open: 0.85, smile: 0.1,  pucker: 0    },
+            E:   { open: 0.55, smile: 0.2,  pucker: 0    },
+            I:   { open: 0.35, smile: 0.15, pucker: 0    },
+            O:   { open: 0.70, smile: 0,    pucker: 0.55 },
+            U:   { open: 0.45, smile: 0,    pucker: 0.75 },
+            GH:  { open: 0.50, smile: 0,    pucker: 0.2  },
+            HA:  { open: 0.60, smile: 0,    pucker: 0    },
+            AA:  { open: 0.90, smile: 0,    pucker: 0    },
+            AI:  { open: 0.65, smile: 0.15, pucker: 0    },
+            OU:  { open: 0.55, smile: 0,    pucker: 0.65 },
+            KH:  { open: 0.45, smile: 0,    pucker: 0.15 },
+            QAF: { open: 0.40, smile: 0,    pucker: 0.1  },
+            AIN: { open: 0.50, smile: 0,    pucker: 0.15 },
+            TTA: { open: 0.30, smile: 0,    pucker: 0.05 },
+            DAD: { open: 0.55, smile: 0,    pucker: 0.1  },
+            ZHA: { open: 0.45, smile: 0,    pucker: 0.2  },
+            SAD: { open: 0.25, smile: 0,    pucker: 0.35 },
+            DHA: { open: 0.35, smile: 0,    pucker: 0.1  },
+            KAF: { open: 0.35, smile: 0,    pucker: 0.05 },
+            HAA: { open: 0.60, smile: 0,    pucker: 0    },
+            TT:  { open: 0.30, smile: 0,    pucker: 0.1  },
+            BB:  { open: 0.05, smile: 0,    pucker: 0.9  },
+            MM:  { open: 0.05, smile: 0,    pucker: 0.85 },
+            WW:  { open: 0.45, smile: 0,    pucker: 0.75 },
+            YY:  { open: 0.35, smile: 0.15, pucker: 0    },
+            NUN: { open: 0.40, smile: 0,    pucker: 0.05 },
+            LAM: { open: 0.40, smile: 0,    pucker: 0.05 },
+            RAA: { open: 0.40, smile: 0.05, pucker: 0.3  },
+            SHN: { open: 0.25, smile: 0.1,  pucker: 0.4  },
+            JIM: { open: 0.25, smile: 0.1,  pucker: 0.4  },
+            ZAY: { open: 0.20, smile: 0,    pucker: 0.3  },
+            SEEN:{ open: 0.20, smile: 0,    pucker: 0.3  },
+            DAL: { open: 0.30, smile: 0,    pucker: 0.1  },
+            ALF: { open: 0.85, smile: 0.1,  pucker: 0    },
+            FER: { open: 0.20, smile: 0,    pucker: 0.6  },
+            THA: { open: 0.30, smile: 0,    pucker: 0.1  },
+            DHAR:{ open: 0.35, smile: 0,    pucker: 0.1  },
+            KHA: { open: 0.45, smile: 0,    pucker: 0.15 },
+            GHA: { open: 0.50, smile: 0,    pucker: 0.2  },
+            QQA: { open: 0.40, smile: 0,    pucker: 0.1  },
+            WAW: { open: 0.45, smile: 0,    pucker: 0.75 },
+            YAA: { open: 0.35, smile: 0.15, pucker: 0    }
         };
 
         // ── English phoneme map (Latin chars → viseme) ──
@@ -993,40 +813,27 @@ class SpeechService {
 
         // ── Arabic phoneme map (Arabic chars → viseme) ──
         this.phonemeMapAr = {
-            // الحروف المتحركة (short vowels)
             'َ':'aa', 'ُ':'U', 'ِ':'I',
-            // الحروف الطويلة
             'ا':'AA', 'ى':'AA', 'آ':'AA',
             'و':'WW', 'ي':'YY',
-            // الحروف الشفوية (bilabial)
             'ب':'BB', 'م':'MM',
-            // الحروف الشفوية (labiodental)
             'ف':'FER',
-            // الحروف الثوية (dental)
             'ث':'THA', 'ذ':'DHAR',
-            // الحروف اللثوية (alveolar)
             'ت':'TT', 'د':'DAL', 'ط':'TTA',
             'ن':'NUN', 'ل':'LAM', 'ر':'RAA',
             'س':'SEEN', 'ز':'ZAY', 'ص':'SAD',
-            // الحروف الخلفية (postalveolar/palatal)
             'ش':'SHN', 'ج':'JIM',
-            // الحروف الحلقية (velar/uvular/pharyngeal)
             'ك':'KAF', 'ق':'QQA', 'خ':'KHA', 'غ':'GHA',
             'ع':'AIN', 'ح':'HAA', 'ه':'HA',
-            // الحروف الخاصة
             'ض':'DAD', 'ظ':'ZHA', 'ء':'sil',
-            // التشكيل الإضافي
-            'ً':'aa', 'ٌ':'U', 'ٌ':'I',
-            'ّ':'sil', 'ْ':'sil', 'ـ':'sil',
-            // أرقام وحروف لاتينية (fallback)
-            '0':'sil','1':'sil','2':'sil','3':'sil','4':'sil',
-            '5':'sil','6':'sil','7':'sil','8':'sil','9':'sil'
+            'ً':'aa', 'ٌ':'U', 'ٍ':'I',
+            'ّ':'sil', 'ْ':'sil', 'ـ':'sil'
         };
 
-        // ── Arabic digraphs / special combinations ──
+        // ── Arabic digraphs ──
         this.arabicDigraphs = {
-            'لا':'LAM', // لام ألف
-            'ال':'sil', // أل التعريف (تُنطق كوحدة)
+            'لا':'LAM',
+            'ال':'sil'
         };
 
         // ── English digraphs ──
@@ -1037,20 +844,81 @@ class SpeechService {
             'ar':'aa', 'er':'E', 'or':'O',
             'ai':'E', 'ay':'E', 'ou':'U', 'ow':'U'
         };
-
-        // ── Punctuation → pause durations (ms) ──
-        this.punctuationPauses = {
-            '.': 300, '۔': 300,     // full stop
-            ',': 150, '،': 150,     // comma (Arabic + English)
-            '!': 350, '؟': 350, '?': 350,  // question
-            ';': 200, '؛': 200,     // semicolon
-            ':': 200,              // colon
-            '—': 250, '–': 250,    // dash
-            '\n': 400              // line break
-        };
     }
 
-    // ── Load voices (async, some browsers need a moment) ──
+    // ── Initialize browser SpeechRecognition (STT) ──
+    initRecognition(onResult, onError, onEnd, lang = 'en-US') {
+        this._sttOnResult = onResult;
+        this._sttOnError  = onError;
+        this._sttOnEnd    = onEnd;
+
+        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRec) {
+            onError?.('Speech recognition not supported in this browser');
+            return false;
+        }
+
+        if (this.recognition) {
+            try { this.recognition.abort(); } catch {}
+            this.recognition = null;
+        }
+
+        this.recognition = new SpeechRec();
+        this.recognition.continuous     = false;
+        this.recognition.interimResults = true;
+        this.recognition.lang           = lang;
+
+        let finalText = '';
+
+        this.recognition.onresult = (e) => {
+            let interim = '', isFinal = false;
+            for (let i = e.resultIndex; i < e.results.length; i++) {
+                const tr = e.results[i][0].transcript;
+                if (e.results[i].isFinal) { finalText += tr; isFinal = true; } else interim += tr;
+            }
+            // ── FIX: Call onResult with the combined text so it shows in the chat box ──
+            this._sttOnResult?.(finalText + interim, isFinal);
+            if (isFinal && finalText.trim().length > 0) {
+                this._sttOnEnd?.(finalText.trim());
+                finalText = '';
+            }
+        };
+
+        this.recognition.onerror = (e) => {
+            this.isListening = false;
+            if (e.error === 'aborted' || e.error === 'no-speech') return;
+            this._sttOnError?.(e.error);
+        };
+
+        this.recognition.onend = () => {
+            this.isListening = false;
+            if (finalText.trim().length > 2) {
+                this._sttOnEnd?.(finalText.trim());
+            }
+            finalText = '';
+        };
+
+        return true;
+    }
+
+    startListening() {
+        if (this.recognition && !this.isListening) {
+            try {
+                this.recognition.start();
+                this.isListening = true;
+            } catch (err) {
+                console.warn('Recognition start error:', err);
+            }
+        }
+    }
+
+    stopListening() {
+        if (this.recognition && this.isListening) {
+            try { this.recognition.stop(); } catch {}
+            this.isListening = false;
+        }
+    }
+
     _ensureVoices() {
         return new Promise((resolve) => {
             if (this._voicesLoaded) { resolve(); return; }
@@ -1067,7 +935,6 @@ class SpeechService {
             if (this.synthesis) {
                 this.synthesis.onvoiceschanged = handler;
             }
-            // Fallback timeout
             setTimeout(handler, 2000);
         });
     }
@@ -1077,11 +944,9 @@ class SpeechService {
         const voices = this.synthesis.getVoices();
         if (!voices.length) return null;
 
-        // Exact match
         let v = voices.find(x => x.lang === lang);
         if (v) return v;
 
-        // Language family
         const family = lang.split('-')[0];
         v = voices.find(x => x.lang.startsWith(family) && x.localService);
         if (v) return v;
@@ -1090,18 +955,15 @@ class SpeechService {
         return voices[0];
     }
 
-    // ── Split text into sentences for natural TTS ──
     _splitIntoSentences(text) {
-        // Split on sentence-ending punctuation, keeping the delimiter
         const parts = text.split(/([.!?؟!\n]+)\s*/);
         const sentences = [];
         for (let i = 0; i < parts.length; i++) {
             if (parts[i] && parts[i].trim()) {
                 let s = parts[i].trim();
-                // Attach the delimiter if it's a separate part
                 if (i + 1 < parts.length && /^[.!?؟!]+$/.test(parts[i + 1])) {
                     s += parts[i + 1];
-                    i++; // skip delimiter
+                    i++;
                 }
                 if (s.trim()) sentences.push(s.trim());
             }
@@ -1109,7 +971,6 @@ class SpeechService {
         return sentences.length > 0 ? sentences : [text];
     }
 
-    // ── Main speak function with sentence-by-sentence TTS ──
     async speakWithLipSync(text, onStart, onEnd, opts = {}) {
         if (!this.synthesis || !text?.trim()) { onEnd?.(); return; }
 
@@ -1122,20 +983,17 @@ class SpeechService {
         const rate = opts.rate ?? 0.95;
         const isArabic = lang.startsWith('ar');
 
-        // Split into sentences for natural delivery
         const sentences = this._splitIntoSentences(text);
 
         this.isSpeaking = true;
         onStart?.();
 
-        // Speak each sentence sequentially
         for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
-            if (!this.isSpeaking) break; // interrupted
+            if (!this.isSpeaking) break;
 
             const sentence = sentences[sIdx];
             await this._speakSentence(sentence, lang, rate, isArabic);
 
-            // Natural pause between sentences (except last)
             if (sIdx < sentences.length - 1 && this.isSpeaking) {
                 await this._wait(250);
             }
@@ -1161,9 +1019,7 @@ class SpeechService {
             let started = false;
 
             utterance.onstart = () => { started = true; };
-
             utterance.onend = () => { resolve(); };
-
             utterance.onerror = (e) => {
                 if (e.error === 'interrupted' || e.error === 'canceled') {
                     resolve();
@@ -1175,14 +1031,13 @@ class SpeechService {
 
             this.synthesis.speak(utterance);
 
-            // Start viseme timeline for this sentence
             const timeline = this._generateVisemeTimeline(sentence, rate, isArabic);
             const startTime = performance.now();
 
             this._visemeFrame = requestAnimationFrame(function tick() {
                 if (!this.isSpeaking || !this.synthesis || !this.synthesis.speaking) {
                     this._stopVisemeTimeline();
-                    if (!started) resolve(); // if onstart never fired
+                    if (!started) resolve();
                     return;
                 }
                 const elapsed = performance.now() - startTime;
@@ -1209,7 +1064,6 @@ class SpeechService {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    // ── Generate viseme timeline (Arabic + English) ──
     _generateVisemeTimeline(text, rate = 1, isArabic = false) {
         const timeline = [];
         const speed = 1 / Math.max(0.5, Math.min(1.5, rate));
@@ -1222,9 +1076,7 @@ class SpeechService {
         return timeline;
     }
 
-    // ── Arabic viseme timeline ──
     _generateArabicTimeline(text, speed, timeline) {
-        // Normalize: keep Arabic letters, vowels, and punctuation
         const clean = text.replace(/[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u064B-\u065F\u0670\u0640\s.,!?؟؛:،—–\n]/g, ' ');
         const tokens = clean.split(/\s+/).filter(Boolean);
         let time = 0;
@@ -1238,13 +1090,11 @@ class SpeechService {
                 let phoneme = null;
                 let consumed = 1;
 
-                // Skip tatweel and diacritics that don't add phonemes
                 if (ch === 'ـ' || ch === 'ّ' || ch === 'ْ') {
                     i++;
                     continue;
                 }
 
-                // Check digraphs first (e.g., لا)
                 if (i + 1 < chars.length) {
                     const pair = chars[i] + chars[i + 1];
                     if (this.arabicDigraphs[pair]) {
@@ -1253,23 +1103,18 @@ class SpeechService {
                     }
                 }
 
-                // Check diacritics (vowels)
                 if (!phoneme && this.phonemeMapAr[ch]) {
                     phoneme = this.phonemeMapAr[ch];
                 }
 
-                // Default fallback
                 if (!phoneme) phoneme = 'aa';
 
-                // Duration based on letter type
                 let base = 80;
-                const vowels = ['َ','ُ','ِ','ً','ٌ','ٍ','ا','ى','آ','و','ي'];
                 const longVowels = ['ا','ى','آ','و','ي'];
                 const bilabials = ['ب','م'];
                 const gutturals = ['ع','ح','ه','خ','غ','ق','ك'];
 
                 if (longVowels.includes(ch)) base = 140;
-                else if (vowels.includes(ch)) base = 100;
                 else if (bilabials.includes(ch)) base = 90;
                 else if (gutturals.includes(ch)) base = 85;
                 else if (ch === 'ر') base = 75;
@@ -1282,12 +1127,10 @@ class SpeechService {
                 i += consumed;
             }
 
-            // Inter-word pause
             time += 50 * speed;
         }
     }
 
-    // ── English viseme timeline ──
     _generateEnglishTimeline(text, speed, timeline) {
         const clean = text.toLowerCase().replace(/[^\p{L}\p{N}\s.,!?;:—–\n]/gu, ' ');
         const tokens = clean.split(/\s+/).filter(Boolean);
@@ -1302,7 +1145,6 @@ class SpeechService {
                 let phoneme = this.phonemeMapEn[ch];
                 let consumed = 1;
 
-                // Check digraphs
                 if (i + 1 < chars.length) {
                     const pair = ch + chars[i + 1];
                     if (this.englishDigraphs[pair]) {
@@ -1320,7 +1162,6 @@ class SpeechService {
                 i += consumed;
             }
 
-            // Inter-word pause
             time += 60 * speed;
         }
     }
@@ -1345,7 +1186,7 @@ class SpeechService {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// AVATAR ENGINE
+// AVATAR ENGINE — with new professional mouth system
 // ═══════════════════════════════════════════════════════════════════
 class AvatarEngine {
     constructor(container) {
@@ -1390,10 +1231,14 @@ class AvatarEngine {
         this.state            = 'IDLE';
         this.expression       = 'neutral';
 
-        this.upperLip   = null;
-        this.lowerLip   = null;
-        this.jaw        = null;
-        this.mouthInner = null;
+        // ── New mouth parts ──
+        this.upperLip     = null;
+        this.lowerLip     = null;
+        this.jaw           = null;
+        this.mouthInterior = null;
+        this.teethUpper    = null;
+        this.teethLower    = null;
+        this.tongue        = null;
 
         this._buildFallbackAvatar();
         this._startLoop();
@@ -1411,39 +1256,103 @@ class AvatarEngine {
     _buildFallbackAvatar() {
         const group = new THREE.Group();
 
-        const headGeo = new THREE.SphereGeometry(0.8, 32, 32);
-        const headMat = new THREE.MeshStandardMaterial({ color: 0x2d3436, roughness: 0.3, metalness: 0.05 });
+        // ── Head ──
+        const headGeo = new THREE.SphereGeometry(0.8, 64, 64);
+        const headMat = new THREE.MeshStandardMaterial({
+            color: 0x2d3436, roughness: 0.35, metalness: 0.05
+        });
         const head = new THREE.Mesh(headGeo, headMat);
         head.position.y = 0.2;
         group.add(head);
 
-        const jawGeo = new THREE.SphereGeometry(0.6, 32, 32);
-        const jawMat = new THREE.MeshStandardMaterial({ color: 0x2d3436, roughness: 0.3, metalness: 0.05 });
+        // ── Jaw (moves down when mouth opens) ──
+        const jawGeo = new THREE.SphereGeometry(0.62, 48, 48, 0, Math.PI * 2, Math.PI * 0.35, Math.PI * 0.5);
+        const jawMat = new THREE.MeshStandardMaterial({
+            color: 0x2d3436, roughness: 0.35, metalness: 0.05
+        });
         this.jaw = new THREE.Mesh(jawGeo, jawMat);
-        this.jaw.position.set(0, -0.45, 0.1);
-        this.jaw.scale.set(1, 0.45, 0.8);
+        this.jaw.position.set(0, -0.42, 0.05);
+        this.jaw.scale.set(1, 0.5, 0.85);
         head.add(this.jaw);
 
-        const lipGeo = new THREE.TorusGeometry(0.3, 0.035, 8, 16);
-        const lipMat = new THREE.MeshStandardMaterial({ color: 0xcc8899, roughness: 0.4, metalness: 0 });
+        // ═══════════════════════════════════════════════════════════
+        // ══ NEW PROFESSIONAL MOUTH SYSTEM ══
+        // ═══════════════════════════════════════════════════════════
 
-        this.upperLip = new THREE.Mesh(lipGeo, lipMat);
-        this.upperLip.position.set(0, -0.12, 0.7);
-        this.upperLip.scale.set(1, 0.6, 0.5);
+        const mouthZ = 0.72;
+        const mouthCenterY = -0.22;
+
+        // ── Mouth interior (dark cavity behind lips) ──
+        const interiorGeo = new THREE.SphereGeometry(0.18, 24, 16);
+        const interiorMat = new THREE.MeshStandardMaterial({
+            color: 0x1a0808, roughness: 0.95, metalness: 0
+        });
+        this.mouthInterior = new THREE.Mesh(interiorGeo, interiorMat);
+        this.mouthInterior.position.set(0, mouthCenterY, mouthZ - 0.05);
+        this.mouthInterior.scale.set(1.2, 0.15, 0.5);
+        head.add(this.mouthInterior);
+
+        // ── Upper teeth ──
+        const teethGeo = new THREE.BoxGeometry(0.32, 0.06, 0.04);
+        const teethMat = new THREE.MeshStandardMaterial({
+            color: 0xfff5e6, roughness: 0.3, metalness: 0.05
+        });
+        this.teethUpper = new THREE.Mesh(teethGeo, teethMat);
+        this.teethUpper.position.set(0, mouthCenterY + 0.02, mouthZ + 0.02);
+        head.add(this.teethUpper);
+
+        // ── Lower teeth ──
+        this.teethLower = new THREE.Mesh(teethGeo.clone(), teethMat);
+        this.teethLower.position.set(0, mouthCenterY - 0.02, mouthZ + 0.02);
+        head.add(this.teethLower);
+
+        // ── Tongue ──
+        const tongueGeo = new THREE.SphereGeometry(0.12, 16, 12);
+        const tongueMat = new THREE.MeshStandardMaterial({
+            color: 0xd04050, roughness: 0.6, metalness: 0
+        });
+        this.tongue = new THREE.Mesh(tongueGeo, tongueMat);
+        this.tongue.position.set(0, mouthCenterY - 0.04, mouthZ - 0.02);
+        this.tongue.scale.set(1.3, 0.3, 0.8);
+        head.add(this.tongue);
+
+        // ── Upper lip (custom shape) ──
+        const upperLipShape = new THREE.Shape();
+        upperLipShape.moveTo(-0.22, 0);
+        upperLipShape.quadraticCurveTo(-0.15, 0.05, -0.08, 0.03);
+        upperLipShape.quadraticCurveTo(0, 0.06, 0.08, 0.03);
+        upperLipShape.quadraticCurveTo(0.15, 0.05, 0.22, 0);
+        upperLipShape.quadraticCurveTo(0.15, -0.02, 0.08, -0.01);
+        upperLipShape.quadraticCurveTo(0, -0.005, -0.08, -0.01);
+        upperLipShape.quadraticCurveTo(-0.15, -0.02, -0.22, 0);
+
+        const upperLipGeo = new THREE.ShapeGeometry(upperLipShape, 32);
+        const lipMat = new THREE.MeshStandardMaterial({
+            color: 0xcc6677, roughness: 0.45, metalness: 0,
+            side: THREE.DoubleSide
+        });
+        this.upperLip = new THREE.Mesh(upperLipGeo, lipMat);
+        this.upperLip.position.set(0, mouthCenterY + 0.04, mouthZ);
         head.add(this.upperLip);
 
-        this.lowerLip = new THREE.Mesh(lipGeo.clone(), lipMat);
-        this.lowerLip.position.set(0, -0.28, 0.7);
-        this.lowerLip.scale.set(1, 0.6, 0.5);
+        // ── Lower lip (custom shape) ──
+        const lowerLipShape = new THREE.Shape();
+        lowerLipShape.moveTo(-0.22, 0);
+        lowerLipShape.quadraticCurveTo(-0.15, -0.06, -0.08, -0.04);
+        lowerLipShape.quadraticCurveTo(0, -0.08, 0.08, -0.04);
+        lowerLipShape.quadraticCurveTo(0.15, -0.06, 0.22, 0);
+        lowerLipShape.quadraticCurveTo(0.15, 0.02, 0.08, 0.01);
+        lowerLipShape.quadraticCurveTo(0, 0.005, -0.08, 0.01);
+        lowerLipShape.quadraticCurveTo(-0.15, 0.02, -0.22, 0);
+
+        const lowerLipGeo = new THREE.ShapeGeometry(lowerLipShape, 32);
+        this.lowerLip = new THREE.Mesh(lowerLipGeo, lipMat.clone());
+        this.lowerLip.position.set(0, mouthCenterY - 0.04, mouthZ);
         head.add(this.lowerLip);
 
-        const mouthGeo = new THREE.SphereGeometry(0.07, 8, 8);
-        const mouthMat = new THREE.MeshStandardMaterial({ color: 0x1a0a0a, roughness: 0.9 });
-        this.mouthInner = new THREE.Mesh(mouthGeo, mouthMat);
-        this.mouthInner.position.set(0, -0.2, 0.75);
-        this.mouthInner.scale.set(1.5, 0.3, 0.3);
-        head.add(this.mouthInner);
+        // ═══════════════════════════════════════════════════════════
 
+        // ── Eyes ──
         const eyeMat = new THREE.MeshStandardMaterial({ color: 0x00f2fe, emissive: 0x0088aa, emissiveIntensity: 0.2 });
         const eyeGeo = new THREE.SphereGeometry(0.1, 16, 16);
         const eL = new THREE.Mesh(eyeGeo, eyeMat); eL.position.set(-0.28, 0.2, 0.7); head.add(eL);
@@ -1602,12 +1511,13 @@ class AvatarEngine {
             requestAnimationFrame(animate);
             const t = clock.getElapsedTime();
 
-            // Smoothing
-            const smooth = 0.15;
+            // ── Smooth mouth state ──
+            const smooth = 0.18;
             this.mouthState.open   += (this.targetMouth.open   - this.mouthState.open)   * smooth;
             this.mouthState.smile  += (this.targetMouth.smile  - this.mouthState.smile)  * smooth;
             this.mouthState.pucker += (this.targetMouth.pucker - this.mouthState.pucker) * smooth;
 
+            // ── Smooth morph targets (for GLTF models) ──
             for (const k of Object.keys(this.targetMorphs)) {
                 const cur = this.morphTargets[k] || 0;
                 const tgt = this.targetMorphs[k] || 0;
@@ -1622,29 +1532,66 @@ class AvatarEngine {
                 }
             }
 
+            // ═══════════════════════════════════════════════════════════
+            // ══ NEW MOUTH ANIMATION ══
+            // ═══════════════════════════════════════════════════════════
             if (this.upperLip && this.lowerLip) {
                 const open   = this.mouthState.open;
-                const smile  = Math.max(0, this.mouthState.smile);
+                const smile  = this.mouthState.smile;
                 const pucker = this.mouthState.pucker;
+                const smileClamped = Math.max(-0.3, Math.min(0.8, smile));
 
-                this.upperLip.position.y = -0.12 - open * 0.2;
-                this.lowerLip.position.y = -0.28 - open * 0.15;
-                this.upperLip.scale.x    = 1 + smile * 0.3;
-                this.upperLip.scale.y    = 1 - smile * 0.2;
-                this.lowerLip.scale.x    = 1 + smile * 0.2;
-                this.upperLip.position.z = 0.7 + pucker * 0.15;
-                this.lowerLip.position.z = 0.7 + pucker * 0.15;
+                // ── Upper lip: moves up slightly on open, widens on smile ──
+                this.upperLip.position.y = -0.18 - open * 0.08 + smileClamped * 0.03;
+                this.upperLip.scale.x = 1 + smileClamped * 0.25 - pucker * 0.15;
+                this.upperLip.scale.y = 1 + Math.abs(smileClamped) * 0.15;
+                this.upperLip.position.z = 0.72 + pucker * 0.08;
 
-                if (this.mouthInner) {
-                    this.mouthInner.scale.y    = 0.3 + open * 0.5;
-                    this.mouthInner.position.y = -0.2 - open * 0.08;
+                // ── Lower lip: moves down on open, follows smile ──
+                this.lowerLip.position.y = -0.26 - open * 0.22 + smileClamped * 0.02;
+                this.lowerLip.scale.x = 1 + smileClamped * 0.2 - pucker * 0.15;
+                this.lowerLip.scale.y = 1 + open * 0.3;
+                this.lowerLip.position.z = 0.72 + pucker * 0.08;
+
+                // ── Mouth interior: expands when open ──
+                if (this.mouthInterior) {
+                    this.mouthInterior.scale.y = 0.15 + open * 1.2;
+                    this.mouthInterior.scale.x = 1.2 + smileClamped * 0.15 - pucker * 0.1;
+                    this.mouthInterior.position.y = -0.22 - open * 0.06;
+                    // Hide interior when mouth is closed
+                    this.mouthInterior.visible = open > 0.02;
                 }
+
+                // ── Upper teeth: stays with upper lip ──
+                if (this.teethUpper) {
+                    this.teethUpper.position.y = -0.20 - open * 0.06 + smileClamped * 0.02;
+                    this.teethUpper.scale.x = 1 + smileClamped * 0.2;
+                    this.teethUpper.visible = open > 0.03;
+                }
+
+                // ── Lower teeth: moves with lower lip ──
+                if (this.teethLower) {
+                    this.teethLower.position.y = -0.24 - open * 0.20;
+                    this.teethLower.scale.x = 1 + smileClamped * 0.15;
+                    this.teethLower.visible = open > 0.05;
+                }
+
+                // ── Tongue: moves down with jaw, slight rise on "R" and "L" sounds ──
+                if (this.tongue) {
+                    this.tongue.position.y = -0.26 - open * 0.15;
+                    this.tongue.scale.y = 0.3 + open * 0.2;
+                    this.tongue.visible = open > 0.04;
+                }
+
+                // ── Jaw: rotates down when mouth opens ──
                 if (this.jaw) {
-                    this.jaw.position.y = -0.45 - open * 0.18;
-                    this.jaw.scale.y    = 0.45 + open * 0.25;
+                    this.jaw.position.y = -0.42 - open * 0.15;
+                    this.jaw.scale.y = 0.5 + open * 0.3;
                 }
             }
+            // ═══════════════════════════════════════════════════════════
 
+            // ── Head rotation ──
             this.headRotation.x += (this.headTarget.x - this.headRotation.x) * 0.1;
             this.headRotation.y += (this.headTarget.y - this.headRotation.y) * 0.1;
             this.headRotation.z += (this.headTarget.z - this.headRotation.z) * 0.1;
@@ -1682,10 +1629,8 @@ class App {
         this.container = document.getElementById('canvas-container');
         this.avatar    = new AvatarEngine(this.container);
         this.speech    = new SpeechService();
-        this.whisper   = new WhisperSTT();
         this.api       = new APIClient();
 
-        // Give the avatar a back-reference to the speech service so it can read viseme data
         this.avatar.speech = this.speech;
 
         this.history      = [];
@@ -1693,19 +1638,22 @@ class App {
         this.isSpeaking   = false;
         this.autoSpeak    = true;
         this.currentText  = '';
-        this._bargeIn      = false; // barge-in flag
 
         // Wire up viseme callback
         this.speech.onViseme = (viseme, intensity) => this._onViseme(viseme, intensity);
 
-        // Configure Whisper from settings
-        this._configureWhisper();
+        const lang = document.getElementById('voice-lang')?.value || 'en-US';
+        this.speech.initRecognition(
+            (text, isFinal) => this._onSpeechResult(text, isFinal),
+            (err)          => this._onSpeechError(err),
+            (finalText)    => this._onSpeechEnd(finalText),
+            lang
+        );
 
         this._bindUI();
         this._syncConfig();
         this.avatar.loadModel(document.getElementById('model-url').value);
 
-        // Pre-load voices for TTS
         if (window.speechSynthesis) {
             window.speechSynthesis.getVoices();
             window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
@@ -1714,15 +1662,7 @@ class App {
         window.addEventListener('resize', () => this.avatar.resize());
         this._showToast('🎤 Nova ready! Speak or type to chat.');
 
-        console.log('🚀 Avatar v7.1 ready.');
-        console.log('📌 Commands: icon.happy(), icon.wave(), icon.shake()');
-    }
-
-    _configureWhisper() {
-        const url   = document.getElementById('whisper-url')?.value || '';
-        const key   = document.getElementById('whisper-key')?.value || '';
-        const model = document.getElementById('whisper-model')?.value || 'whisper-1';
-        this.whisper.configure(url, key, model);
+        console.log('🚀 Avatar v7.3 ready.');
     }
 
     _syncConfig() {
@@ -1744,8 +1684,8 @@ class App {
 
         const micBtn = document.getElementById('mic-btn');
         micBtn.addEventListener('click', () => {
-            if (this.whisper.isRecording) {
-                this.whisper.stop();
+            if (this.speech.isListening) {
+                this.speech.stopListening();
                 micBtn.classList.remove('recording');
                 micBtn.textContent = '🎤';
             } else {
@@ -1783,8 +1723,12 @@ class App {
         });
 
         document.getElementById('voice-lang').addEventListener('change', (e) => {
-            // Reconfigure Whisper if needed
-            this._configureWhisper();
+            this.speech.initRecognition(
+                (t, f) => this._onSpeechResult(t, f),
+                (err)  => this._onSpeechError(err),
+                (t)    => this._onSpeechEnd(t),
+                e.target.value
+            );
         });
 
         ['api-base', 'api-key', 'model-name'].forEach(id => {
@@ -1793,22 +1737,14 @@ class App {
             el.addEventListener('input',  () => this._syncConfig());
         });
 
-        ['whisper-url', 'whisper-key', 'whisper-model'].forEach(id => {
-            const el = document.getElementById(id);
-            el.addEventListener('change', () => this._configureWhisper());
-            el.addEventListener('input',  () => this._configureWhisper());
-        });
-
-        // Click on agent icon = wave gesture
         document.getElementById('agent-icon-container').addEventListener('click', () => icon.wave());
     }
 
     _startVoiceInput() {
-        // ── Barge-in: if avatar is speaking, stop it ──
+        // ── Barge-in: if avatar is speaking, stop it first ──
         if (this.isSpeaking) {
             this.speech.stopSpeaking();
             this.isSpeaking = false;
-            this._bargeIn = true;
             document.getElementById('voice-indicator').classList.remove('active');
             document.getElementById('lip-sync-visualizer').classList.remove('active');
             this._showToast('🔇 Stopped speaking, listening...');
@@ -1819,23 +1755,17 @@ class App {
         micBtn.classList.add('recording');
         this._showToast('🎤 Listening... Speak now');
 
-        const lang = document.getElementById('voice-lang')?.value || 'en-US';
-
-        this.whisper.start(
-            (text, isFinal) => this._onSpeechResult(text, isFinal),
-            (err)          => this._onSpeechError(err),
-            (finalText)    => this._onSpeechEnd(finalText),
-            lang
-        );
-
+        this.speech.startListening();
         this.avatar.setState('LISTENING');
         this.avatar.setExpression('listening');
         this._updateTranscript('Listening...', '👤 You');
         this.currentText = '';
     }
 
-    _onSpeechResult(text /*, isFinal*/) {
+    // ── FIX: This now directly updates the chat box with interim + final text ──
+    _onSpeechResult(text, isFinal) {
         this.currentText = text;
+        // ── Directly update the transcript DOM element so user sees text live ──
         this._updateTranscript(text, '👤 You');
     }
 
@@ -1844,7 +1774,7 @@ class App {
         const micBtn = document.getElementById('mic-btn');
         micBtn.textContent = '🎤';
         micBtn.classList.remove('recording');
-        this._showToast(`⚠️ ${err}`);
+        this._showToast(`⚠️ Speech error: ${err}`);
         this.avatar.setState('IDLE');
         this.avatar.setExpression('neutral');
     }
@@ -1904,7 +1834,6 @@ class App {
             );
 
             if (this.autoSpeak && responseText.trim()) {
-                // Detect punctuation-based gestures
                 const gestures = this._analyzeGestures(responseText);
                 for (let i = 0; i < gestures.length; i++) {
                     setTimeout(() => this.avatar.playGesture(gestures[i]), 300 + i * 600);
@@ -1925,7 +1854,7 @@ class App {
         }
 
         this.isProcessing = false;
-        if (!this.whisper.isRecording) this.avatar.setState('IDLE');
+        if (!this.speech.isListening) this.avatar.setState('IDLE');
     }
 
     _analyzeGestures(text) {
@@ -1982,7 +1911,7 @@ class App {
     _interrupt() {
         if (this._abortCtl) this._abortCtl.abort();
         this.speech.stopSpeaking();
-        this.whisper.stop();
+        this.speech.stopListening();
         this.isProcessing = false;
         this.isSpeaking   = false;
 
